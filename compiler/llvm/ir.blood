@@ -907,7 +907,7 @@ pub fn shard_layout(target: LlvmTarget) -> str {
         LlvmTarget.X86_64MacOs => "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128",
         LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android => "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
         LlvmTarget.X86_64Windows => "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
-        LlvmTarget.Aarch64Windows => "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
+        LlvmTarget.Aarch64Windows | LlvmTarget.Aarch64Uefi => "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
         LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20",
     }
 }
@@ -917,7 +917,9 @@ pub fn push_target_header(mut out: str, target: LlvmTarget, triple: str) {
     out.push("target datalayout = \"")
     out.push(shard_layout(target))
     out.push("\"\ntarget triple = \"")
-    out.push(triple)
+    // LLVM has no AArch64 COFF backend under a `uefi` OS name, so the module says what the code is:
+    // AArch64 COFF. Everything else about the target stays UEFI (`target_profile`).
+    out.push(if target is LlvmTarget.Aarch64Uefi { target_profile(.Aarch64Windows).triple() } else { triple })
     out.push("\"\n")
 }
 

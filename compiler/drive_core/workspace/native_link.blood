@@ -309,7 +309,7 @@ priv fn FfiSpec.os_section(ffi: FfiSpec, os: compiler.TargetOsKind) -> Option<vi
         | .Tvos | .TvosSimulator
         | .VisionOs | .VisionOsSimulator
         | .WatchOs | .WatchOsSimulator
-        | .Android | .Wasi | .Unknown => .None
+        | .Android | .Wasi | .Unknown | .Uefi => .None
     }
 }
 
@@ -875,6 +875,8 @@ priv fn pkg_win_res_for_home(
 
 /// Pure in-memory check for whether any FFI-reached package links native code on `os`.
 priv fn pkg_reached_has_native_code(found: Vec<PkgFound>, reached: [u64], os: compiler.TargetOsKind) -> bool {
+    // On UEFI the runtime floor itself calls the program's exports ([[compiler.push_uefi_floor]]).
+    if os is .Uefi { return true }
     for k in reached {
         let .Some(ffi) = found[k].manifest.ffi else { continue }
         if ffi.common.has_native_code() { return true }

@@ -1,0 +1,207 @@
+/// The UEFI runtime floor: what `aarch64-unknown-uefi` runs on instead of an operating system.
+///
+/// The firmware loads the image and calls `efi_main(image, system_table)`. This unit points `x18`
+/// at a one-slot thread block (the COFF `thread_local` model reads it), keeps both arguments and
+/// calls the program's `@main`. Everything the runtime would ask a C library for is defined here:
+/// memory primitives, an allocator over memory the program lends it, and `write` / `_exit`, which
+/// go to the two functions the program must export:
+///
+/// - `blood_efi_write(ptr, len)`: put bytes on the console (traps and `std.sys.Stdio` arrive here);
+/// - `blood_efi_exit(code)`: stop; it must not return.
+///
+/// A program reads `blood_efi_image()` / `blood_efi_system_table()` and lends memory with
+/// `blood_efi_heap(base, len)`. Until it does, allocations come from a 1 MiB block in the image.
+namespace compiler;
+
+/// Live block header sentinel `"B2AL"`, cleared on free so a second free traps.
+priv const UEFI_ALLOC_MAGIC: i32 = 1110589772;
+
+/// Memory the image carries for allocations made before the program lends any.
+priv const UEFI_SEED_HEAP_BYTES: u64 = 1048576;
+
+pub fn push_uefi_floor(mut out: str, link: str) {
+    push_uefi_entry(mut out, link)
+    push_uefi_allocator(mut out, link)
+    push_uefi_mem(mut out, link)
+    push_uefi_host_stubs(mut out, link)
+    push_uefi_print(mut out, link)
+}
+
+/// `efi_main`, the thread block behind `x18`, and the program's two questions about its loader.
+/// `_tls_start` opens the merged `.tls` section, so core 0 uses that section in place as its
+/// thread-local block; `_tls_end` closes it for a program that copies the block for another core.
+priv fn push_uefi_entry(mut out: str, link: str) {
+    for line in [
+        ".text", ".globl efi_main", ".p2align 2", "efi_main:",
+        "adrp x18, __blood_efi_thread", "add x18, x18, :lo12:__blood_efi_thread",
+        "b __blood_efi_start",
+    ] {
+        out.push("module asm \"$line\"\n")
+    }
+    out.push("@_tls_start = global i64 0, section \".tls\", align 64\n")
+    out.push("@_tls_end = global i64 0, section \".tls$$ZZZ\", align 8\n")
+    out.push("@_tls_index = global i32 0, align 4\n")
+    out.push("@__blood_efi_tls = global [1 x ptr] [ptr @_tls_start], align 8\n")
+    out.push("@__blood_efi_thread = global { [11 x i64], ptr, [4 x i64] } { [11 x i64] zeroinitializer, ptr @__blood_efi_tls, [4 x i64] zeroinitializer }, align 16\n")
+    out.push("@__blood_efi_image = ${link}global i64 0, align 8\n@__blood_efi_st = ${link}global i64 0, align 8\n")
+    out.push("declare i32 @main(i32, ptr, ptr)\n")
+    push_ir_fn(mut out, "define i64 @__blood_efi_start(i64 %image, i64 %st) #0", [
+        ("entry", ["store i64 %image, ptr @__blood_efi_image, align 8", "store i64 %st, ptr @__blood_efi_st, align 8", "%r = call i32 @main(i32 0, ptr null, ptr null)", "%w = zext i32 %r to i64", "ret i64 %w"]),
+    ])
+    push_ir_fn(mut out, "define i64 @blood_efi_image() #0", [
+        ("entry", ["%v = load i64, ptr @__blood_efi_image, align 8", "ret i64 %v"]),
+    ])
+    push_ir_fn(mut out, "define i64 @blood_efi_system_table() #0", [
+        ("entry", ["%v = load i64, ptr @__blood_efi_st, align 8", "ret i64 %v"]),
+    ])
+}
+
+/// A power-of-two allocator: a request takes the smallest `2^k` block (`k >= 5`) that holds it
+/// plus a 16-byte header, from that size's free list or from the end of the lent region. The
+/// header right below the returned pointer keeps the block's base, `k` and the live sentinel, so
+/// an over-aligned pointer frees like any other. One core allocates; nothing here locks.
+priv fn push_uefi_allocator(mut out: str, link: str) {
+    ensure_rt_decl(mut out, "@llvm.ctlz.i64", "declare i64 @llvm.ctlz.i64(i64, i1 immarg) nounwind readnone")
+    ensure_rt_decl(mut out, "@llvm.umul.with.overflow.i64", DECL_UMUL_OVF_I64)
+    out.push("@__blood_efi_seed = private global [$UEFI_SEED_HEAP_BYTES x i8] zeroinitializer, align 4096\n")
+    out.push("@__blood_efi_cur = private global i64 ptrtoint (ptr @__blood_efi_seed to i64), align 8\n")
+    out.push("@__blood_efi_end = private global i64 ptrtoint (ptr getelementptr (i8, ptr @__blood_efi_seed, i64 $UEFI_SEED_HEAP_BYTES) to i64), align 8\n")
+    out.push("@__blood_efi_free = private global [64 x ptr] zeroinitializer, align 8\n")
+    push_ir_fn(mut out, "define void @blood_efi_heap(i64 %base, i64 %len) #0", [
+        ("entry", ["%b0 = add i64 %base, 15", "%b = and i64 %b0, -16", "%e = add i64 %base, %len", "store i64 %b, ptr @__blood_efi_cur, align 8", "store i64 %e, ptr @__blood_efi_end, align 8", "ret void"]),
+    ])
+    push_ir_fn(mut out, "define private ptr @__blood_efi_alloc(i64 %size, i64 %align) #0", [
+        ("entry", ["%wide = icmp ugt i64 %align, 16", "%pad = select i1 %wide, i64 %align, i64 16", "%need = add i64 %size, %pad", "%ov = icmp ult i64 %need, %size", "%hi = icmp ugt i64 %need, 1125899906842624", "%bad = or i1 %ov, %hi", "br i1 %bad, label %fail, label %class"]),
+        ("class", ["%m1 = sub i64 %need, 1", "%lz = call i64 @llvm.ctlz.i64(i64 %m1, i1 false)", "%k0 = sub i64 64, %lz", "%small = icmp ult i64 %k0, 5", "%k = select i1 %small, i64 5, i64 %k0", "%slot = getelementptr inbounds [64 x ptr], ptr @__blood_efi_free, i64 0, i64 %k", "%head = load ptr, ptr %slot, align 8", "%none = icmp eq ptr %head, null", "br i1 %none, label %bump, label %pop"]),
+        ("pop", ["%next = load ptr, ptr %head, align 8", "store ptr %next, ptr %slot, align 8", "%popped = ptrtoint ptr %head to i64", "br label %carve"]),
+        ("bump", ["%bytes = shl i64 1, %k", "%cur = load i64, ptr @__blood_efi_cur, align 8", "%end = load i64, ptr @__blood_efi_end, align 8", "%left = sub i64 %end, %cur", "%fits = icmp uge i64 %left, %bytes", "br i1 %fits, label %take, label %fail"]),
+        ("take", ["%ncur = add i64 %cur, %bytes", "store i64 %ncur, ptr @__blood_efi_cur, align 8", "br label %carve"]),
+        ("carve", ["%blk = phi i64 [ %popped, %pop ], [ %cur, %take ]", "%u0 = add i64 %blk, %pad", "%neg = sub i64 0, %pad", "%u = and i64 %u0, %neg", "%hb = sub i64 %u, 16", "%hp = inttoptr i64 %hb to ptr", "store i64 %blk, ptr %hp, align 8", "%kp = getelementptr inbounds i8, ptr %hp, i64 8", "%k32 = trunc i64 %k to i32", "store i32 %k32, ptr %kp, align 4", "%mp = getelementptr inbounds i8, ptr %hp, i64 12", "store i32 $UEFI_ALLOC_MAGIC, ptr %mp, align 4", "%up = inttoptr i64 %u to ptr", "ret ptr %up"]),
+        ("fail", ["ret ptr null"]),
+    ])
+    push_ir_fn(mut out, "define ${link}noalias ptr @malloc(i64 %size) #0", [
+        ("entry", ["%p = tail call ptr @__blood_efi_alloc(i64 %size, i64 16)", "ret ptr %p"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @posix_memalign(ptr %dst, i64 %align, i64 %size) #0", [
+        ("entry", ["%p = call ptr @__blood_efi_alloc(i64 %size, i64 %align)", "%null = icmp eq ptr %p, null", "br i1 %null, label %nomem, label %ok"]),
+        ("ok", ["store ptr %p, ptr %dst, align 8", "ret i32 0"]),
+        ("nomem", ["ret i32 12"]),
+    ])
+    push_ir_fn(mut out, "define ${link}void @free(ptr %p) #0", [
+        ("entry", ["%null = icmp eq ptr %p, null", "br i1 %null, label %done, label %live"]),
+        ("live", ["%hp = getelementptr inbounds i8, ptr %p, i64 -16", "%mp = getelementptr inbounds i8, ptr %p, i64 -4", "%mag = load i32, ptr %mp, align 4", "%ok = icmp eq i32 %mag, $UEFI_ALLOC_MAGIC", "br i1 %ok, label %give, label %bad"]),
+        ("give", ["store i32 0, ptr %mp, align 4", "%blk = load ptr, ptr %hp, align 8", "%kp = getelementptr inbounds i8, ptr %p, i64 -8", "%k32 = load i32, ptr %kp, align 4", "%k = zext i32 %k32 to i64", "%slot = getelementptr inbounds [64 x ptr], ptr @__blood_efi_free, i64 0, i64 %k", "%head = load ptr, ptr %slot, align 8", "store ptr %head, ptr %blk, align 8", "store ptr %blk, ptr %slot, align 8", "br label %done"]),
+        ("bad", ["call void @__blood_trap_double_free(ptr @.rt_site)", "unreachable"]),
+        ("done", ["ret void"]),
+    ])
+    push_ir_fn(mut out, "define ${link}noalias ptr @calloc(i64 %n, i64 %size) #0", [
+        ("entry", ["%mo = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %n, i64 %size)", "%tot = extractvalue { i64, i1 } %mo, 0", "%ov = extractvalue { i64, i1 } %mo, 1", "br i1 %ov, label %fail, label %go"]),
+        ("go", ["%p = call ptr @__blood_efi_alloc(i64 %tot, i64 16)", "%null = icmp eq ptr %p, null", "br i1 %null, label %fail, label %zero"]),
+        ("zero", ["call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 %tot, i1 false)", "ret ptr %p"]),
+        ("fail", ["ret ptr null"]),
+    ])
+    push_ir_fn(mut out, "define ${link}ptr @realloc(ptr %p, i64 %size) #0", [
+        ("entry", ["%null = icmp eq ptr %p, null", "br i1 %null, label %fresh, label %old"]),
+        ("fresh", ["%f = tail call ptr @__blood_efi_alloc(i64 %size, i64 16)", "ret ptr %f"]),
+        ("old", ["%hp = getelementptr inbounds i8, ptr %p, i64 -16", "%blk = load i64, ptr %hp, align 8", "%kp = getelementptr inbounds i8, ptr %p, i64 -8", "%k32 = load i32, ptr %kp, align 4", "%k = zext i32 %k32 to i64", "%bytes = shl i64 1, %k", "%end = add i64 %blk, %bytes", "%ua = ptrtoint ptr %p to i64", "%room = sub i64 %end, %ua", "%fits = icmp ule i64 %size, %room", "br i1 %fits, label %keep, label %move"]),
+        ("keep", ["ret ptr %p"]),
+        ("move", ["%n = call ptr @__blood_efi_alloc(i64 %size, i64 16)", "%nn = icmp eq ptr %n, null", "br i1 %nn, label %fail, label %copy"]),
+        ("copy", ["call void @llvm.memcpy.p0.p0.i64(ptr %n, ptr %p, i64 %room, i1 false)", "call void @free(ptr %p)", "ret ptr %n"]),
+        ("fail", ["ret ptr null"]),
+    ])
+}
+
+/// Byte loops behind the C names LLVM lowers its memory intrinsics to. Copies and fills run 16
+/// bytes at a time while they can; `"no-builtins"` on the unit keeps a loop from becoming a call to itself.
+priv fn push_uefi_mem(mut out: str, link: str) {
+    push_ir_fn(mut out, "define ptr @memcpy(ptr %d, ptr %s, i64 %n) #0", [
+        ("entry", ["br label %wide"]),
+        ("wide", ["%i = phi i64 [ 0, %entry ], [ %i16, %step ]", "%i16 = add i64 %i, 16", "%w = icmp ule i64 %i16, %n", "br i1 %w, label %step, label %tail"]),
+        ("step", ["%sp = getelementptr i8, ptr %s, i64 %i", "%dp = getelementptr i8, ptr %d, i64 %i", "%v = load <16 x i8>, ptr %sp, align 1", "store <16 x i8> %v, ptr %dp, align 1", "br label %wide"]),
+        ("tail", ["%j = phi i64 [ %i, %wide ], [ %j1, %byte ]", "%m = icmp ult i64 %j, %n", "br i1 %m, label %byte, label %done"]),
+        ("byte", ["%sb = getelementptr i8, ptr %s, i64 %j", "%db = getelementptr i8, ptr %d, i64 %j", "%b = load i8, ptr %sb, align 1", "store i8 %b, ptr %db, align 1", "%j1 = add i64 %j, 1", "br label %tail"]),
+        ("done", ["ret ptr %d"]),
+    ])
+    push_ir_fn(mut out, "define ptr @memmove(ptr %d, ptr %s, i64 %n) #0", [
+        ("entry", ["%da = ptrtoint ptr %d to i64", "%sa = ptrtoint ptr %s to i64", "%gap = sub i64 %da, %sa", "%fwd = icmp uge i64 %gap, %n", "br i1 %fwd, label %up, label %down"]),
+        ("up", ["%r = tail call ptr @memcpy(ptr %d, ptr %s, i64 %n)", "ret ptr %r"]),
+        ("down", ["%i = phi i64 [ %n, %entry ], [ %i1, %byte ]", "%z = icmp eq i64 %i, 0", "br i1 %z, label %done, label %byte"]),
+        ("byte", ["%i1 = sub i64 %i, 1", "%sp = getelementptr i8, ptr %s, i64 %i1", "%dp = getelementptr i8, ptr %d, i64 %i1", "%b = load i8, ptr %sp, align 1", "store i8 %b, ptr %dp, align 1", "br label %down"]),
+        ("done", ["ret ptr %d"]),
+    ])
+    push_ir_fn(mut out, "define ptr @memset(ptr %d, i32 %c, i64 %n) #0", [
+        ("entry", ["%b = trunc i32 %c to i8", "%v0 = insertelement <16 x i8> poison, i8 %b, i64 0", "%v = shufflevector <16 x i8> %v0, <16 x i8> poison, <16 x i32> zeroinitializer", "br label %wide"]),
+        ("wide", ["%i = phi i64 [ 0, %entry ], [ %i16, %step ]", "%i16 = add i64 %i, 16", "%w = icmp ule i64 %i16, %n", "br i1 %w, label %step, label %tail"]),
+        ("step", ["%dp = getelementptr i8, ptr %d, i64 %i", "store <16 x i8> %v, ptr %dp, align 1", "br label %wide"]),
+        ("tail", ["%j = phi i64 [ %i, %wide ], [ %j1, %byte ]", "%m = icmp ult i64 %j, %n", "br i1 %m, label %byte, label %done"]),
+        ("byte", ["%db = getelementptr i8, ptr %d, i64 %j", "store i8 %b, ptr %db, align 1", "%j1 = add i64 %j, 1", "br label %tail"]),
+        ("done", ["ret ptr %d"]),
+    ])
+    push_ir_fn(mut out, "define i32 @memcmp(ptr %a, ptr %b, i64 %n) #0", [
+        ("entry", ["br label %loop"]),
+        ("loop", ["%i = phi i64 [ 0, %entry ], [ %i1, %same ]", "%m = icmp ult i64 %i, %n", "br i1 %m, label %cmp, label %eq"]),
+        ("cmp", ["%ap = getelementptr i8, ptr %a, i64 %i", "%bp = getelementptr i8, ptr %b, i64 %i", "%av = load i8, ptr %ap, align 1", "%bv = load i8, ptr %bp, align 1", "%s = icmp eq i8 %av, %bv", "br i1 %s, label %same, label %diff"]),
+        ("same", ["%i1 = add i64 %i, 1", "br label %loop"]),
+        ("diff", ["%az = zext i8 %av to i32", "%bz = zext i8 %bv to i32", "%r = sub i32 %az, %bz", "ret i32 %r"]),
+        ("eq", ["ret i32 0"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i64 @strlen(ptr %s) #0", [
+        ("entry", ["br label %loop"]),
+        ("loop", ["%i = phi i64 [ 0, %entry ], [ %i1, %step ]", "%p = getelementptr i8, ptr %s, i64 %i", "%b = load i8, ptr %p, align 1", "%z = icmp eq i8 %b, 0", "br i1 %z, label %done, label %step"]),
+        ("step", ["%i1 = add i64 %i, 1", "br label %loop"]),
+        ("done", ["ret i64 %i"]),
+    ])
+}
+
+/// `write` and `_exit` reach the program's own console and stop; the rest answers as an empty host.
+priv fn push_uefi_host_stubs(mut out: str, link: str) {
+    out.push("declare void @blood_efi_write(ptr, i64)\ndeclare void @blood_efi_exit(i32)\n")
+    out.push("@__blood_efi_errno = private global i32 0, align 4\n")
+    push_ir_fn(mut out, "define ${link}i64 @write(i32 %fd, ptr %buf, i64 %n) #0", [
+        ("entry", ["call void @blood_efi_write(ptr %buf, i64 %n)", "ret i64 %n"]),
+    ])
+    push_ir_fn(mut out, "define ${link}void @_exit(i32 %code) noreturn #0", [
+        ("entry", ["call void @blood_efi_exit(i32 %code)", "call void @llvm.trap()", "unreachable"]),
+    ])
+    push_ir_fn(mut out, "define ${link}void @_longjmp(ptr %env, i32 %val) noreturn #0", [
+        ("entry", ["call void @llvm.trap()", "unreachable"]),
+    ])
+    push_ir_fn(mut out, "define ${link}ptr @__errno_location() #0", [("entry", ["ret ptr @__blood_efi_errno"])])
+    push_ir_fn(mut out, "define ${link}ptr @getenv(ptr %name) #0", [("entry", ["ret ptr null"])])
+    push_ir_fn(mut out, "define ${link}i32 @fflush(ptr %f) #0", [("entry", ["ret i32 0"])])
+    push_ir_fn(mut out, "define ${link}i32 @putchar(i32 %c) #0", [
+        ("entry", ["%b = alloca i8, align 1", "%t = trunc i32 %c to i8", "store i8 %t, ptr %b, align 1", "call void @blood_efi_write(ptr %b, i64 1)", "ret i32 %c"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @dup2(i32 %a, i32 %b) #0", [("entry", ["ret i32 -1"])])
+}
+
+/// The runtime's own diagnostics format through `printf`: `%s`, `%.*s`, `%d` and `%llu` are all
+/// they use, so that is all this prints. An AArch64 COFF `va_list` is one pointer to 8-byte slots.
+priv fn push_uefi_print(mut out: str, link: str) {
+    out.push("declare void @llvm.va_start.p0(ptr)\ndeclare void @llvm.va_end.p0(ptr)\n")
+    push_ir_fn(mut out, "define private void @__blood_efi_num(i64 %v, i1 %neg) #0", [
+        ("entry", ["%buf = alloca [24 x i8], align 8", "br label %loop"]),
+        ("loop", ["%x = phi i64 [ %v, %entry ], [ %q, %loop ]", "%i = phi i64 [ 24, %entry ], [ %i1, %loop ]", "%i1 = sub i64 %i, 1", "%q = udiv i64 %x, 10", "%m = mul i64 %q, 10", "%d = sub i64 %x, %m", "%c = trunc i64 %d to i8", "%a = add i8 %c, 48", "%p = getelementptr [24 x i8], ptr %buf, i64 0, i64 %i1", "store i8 %a, ptr %p, align 1", "%more = icmp ne i64 %q, 0", "br i1 %more, label %loop, label %sign"]),
+        ("sign", ["br i1 %neg, label %minus, label %put"]),
+        ("minus", ["%i2 = sub i64 %i1, 1", "%mp = getelementptr [24 x i8], ptr %buf, i64 0, i64 %i2", "store i8 45, ptr %mp, align 1", "br label %put"]),
+        ("put", ["%s = phi i64 [ %i1, %sign ], [ %i2, %minus ]", "%sp = getelementptr [24 x i8], ptr %buf, i64 0, i64 %s", "%n = sub i64 24, %s", "call void @blood_efi_write(ptr %sp, i64 %n)", "ret void"]),
+    ])
+    push_ir_fn(mut out, "define private void @__blood_efi_vprint(ptr %fmt, ptr %ap0) #0", [
+        ("entry", ["br label %next"]),
+        ("next", ["%f = phi ptr [ %fmt, %entry ], [ %f1, %lit ], [ %g1, %str ], [ %g1, %num ], [ %g1, %skip ]", "%ap = phi ptr [ %ap0, %entry ], [ %ap, %lit ], [ %ap_s, %str ], [ %ap_n, %num ], [ %ap, %skip ]", "%c = load i8, ptr %f, align 1", "%f1 = getelementptr i8, ptr %f, i64 1", "switch i8 %c, label %lit [ i8 0, label %done i8 37, label %spec ]"]),
+        ("lit", ["call void @blood_efi_write(ptr %f, i64 1)", "br label %next"]),
+        ("spec", ["%g = phi ptr [ %f1, %next ], [ %g1, %flag ]", "%star = phi i1 [ false, %next ], [ %star1, %flag ]", "%long = phi i1 [ false, %next ], [ %long1, %flag ]", "%k = load i8, ptr %g, align 1", "%g1 = getelementptr i8, ptr %g, i64 1", "switch i8 %k, label %skip [ i8 46, label %flag i8 42, label %flag i8 108, label %flag i8 115, label %str i8 100, label %num i8 117, label %num ]"]),
+        ("flag", ["%isst = icmp eq i8 %k, 42", "%star1 = or i1 %star, %isst", "%islo = icmp eq i8 %k, 108", "%long1 = or i1 %long, %islo", "br label %spec"]),
+        ("skip", ["%end_k = icmp eq i8 %k, 0", "br i1 %end_k, label %done, label %next"]),
+        ("str", ["%w = load i64, ptr %ap, align 8", "%ap8 = getelementptr i8, ptr %ap, i64 8", "%ap16 = getelementptr i8, ptr %ap, i64 16", "%pp = select i1 %star, ptr %ap8, ptr %ap", "%ap_s = select i1 %star, ptr %ap16, ptr %ap8", "%s = load ptr, ptr %pp, align 8", "%len = call i64 @strlen(ptr %s)", "%w32 = and i64 %w, 4294967295", "%n = select i1 %star, i64 %w32, i64 %len", "call void @blood_efi_write(ptr %s, i64 %n)", "br label %next"]),
+        ("num", ["%raw = load i64, ptr %ap, align 8", "%ap_n = getelementptr i8, ptr %ap, i64 8", "%lo = trunc i64 %raw to i32", "%sx = sext i32 %lo to i64", "%v = select i1 %long, i64 %raw, i64 %sx", "%isd = icmp eq i8 %k, 100", "%lt = icmp slt i64 %v, 0", "%neg = and i1 %isd, %lt", "%nv = sub i64 0, %v", "%mag = select i1 %neg, i64 %nv, i64 %v", "call void @__blood_efi_num(i64 %mag, i1 %neg)", "br label %next"]),
+        ("done", ["ret void"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @printf(ptr %fmt, ...) #0", [
+        ("entry", ["%va = alloca ptr, align 8", "call void @llvm.va_start.p0(ptr %va)", "%ap = load ptr, ptr %va, align 8", "call void @__blood_efi_vprint(ptr %fmt, ptr %ap)", "call void @llvm.va_end.p0(ptr %va)", "ret i32 0"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @dprintf(i32 %fd, ptr %fmt, ...) #0", [
+        ("entry", ["%va = alloca ptr, align 8", "call void @llvm.va_start.p0(ptr %va)", "%ap = load ptr, ptr %va, align 8", "call void @__blood_efi_vprint(ptr %fmt, ptr %ap)", "call void @llvm.va_end.p0(ptr %va)", "ret i32 0"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @snprintf(ptr %buf, i64 %cap, ptr %fmt, ...) #0", [("entry", ["ret i32 0"])])
+}

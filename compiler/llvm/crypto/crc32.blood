@@ -99,7 +99,7 @@ priv fn crc32_tail_mode(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs)
         }
     }
     match target {
-        LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows => match isa {
+        LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows | LlvmTarget.Aarch64Uefi => match isa {
             SimdIsa.Neon | SimdIsa.NeonCrypto => CrcTailMode.ArmTbl
             _ => CrcTailMode.Shift128
         }
@@ -427,6 +427,10 @@ priv fn push_crc32_ieee_helpers(target: LlvmTarget, isa: SimdIsa, attrs: TargetC
             traps.sites.push(global_row(glob, "${glob} = internal global i8 0, align 1\n", true))
             traps.allocs.push(text_def_row("@__blood_crc32_ieee_dispatch", crc32_arm_dispatch_ir(probe), true))
             "@__blood_crc32_ieee_dispatch"
+        }
+        LlvmTarget.Aarch64Uefi if isa is SimdIsa.NeonCrypto => {
+            push_crc32_arm_helpers(attrs, tail, mut traps)
+            "@__blood_crc32_ieee_arm"
         }
         _ => {
             traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))

@@ -357,12 +357,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     let mode = rt.mode
     if mode is RtMode.Shared { fail BodyGap { reason: "shared runtime is supplied by the host" } }
     let target = rt_input_target(rt)?
-    if target_is_freestanding(target) {
-        return match target {
-            LlvmTarget.Wasm32Unknown => rt.emit_wasm_rt_ir()?
-            _ => fail BodyGap { reason: "no freestanding page source for target ${rt.target}" }
-        }
-    }
+    if target is LlvmTarget.Wasm32Unknown { return rt.emit_wasm_rt_ir()? }
     let exports = mode is RtMode.Library || mode is RtMode.HostExport
     let pal = ptr_bytes(target_ptr_width(target))
     let out: str = str_cap_seed(75000u64, "source_filename = \"blood\"\n; Shared per-unit runtime\n")
@@ -379,7 +374,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     } else if target is LlvmTarget.Wasm32Wasi {
         // Define write before the stderr helper would declare it as an external.
         push_wasi_stdio(mut out)
-    } else {
+    } else if !(target is LlvmTarget.Aarch64Uefi) {
         push_c_decls(
             mut decls,
             [
@@ -404,6 +399,8 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     decls.push(c_decl("llvm.frameaddress.p0", DECL_FRAMEADDRESS))
     sort_and_dedup(mut decls)?
     push_rows_text(mut out, decls)
+    // Before any helper below declares `write` or `malloc` as an external.
+    if target is LlvmTarget.Aarch64Uefi { push_uefi_floor(mut out, rt_visibility(mode)) }
     out.push("\n")
     if image is CrashImage.Executable {
         // A crash during initializers can still walk the provider itself.
@@ -482,6 +479,9 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
         // Match `wasm_rt_ir`: tag #0/#1 with `"no-builtins"` so weak libc/math fallbacks cannot lower into self-calls.
         let suffix = target_cpu_attr_suffix(rt.target_attrs)
         out.push("\nattributes #0 = { nounwind \"no-builtins\" ${UNIT_ATTR_BODY}${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
+    } else if target is LlvmTarget.Aarch64Uefi {
+        // `"no-builtins"` keeps the floor's own memory loops from lowering into calls to themselves.
+        out.push("\nattributes #0 = { nounwind \"no-builtins\" ${UNIT_ATTR_BODY}${unit_stack_probe_attrs(target)}${target_cpu_attr_suffix(rt.target_attrs)} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
     } else {
         if target_is_windows(target) {
             push_windows_f16_libcalls(mut out)

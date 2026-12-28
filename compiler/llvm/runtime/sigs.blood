@@ -323,6 +323,8 @@ pub fn target_feature_attr_row(group: str, extra: str, attrs: TargetCpuAttrs) ->
 pub fn unit_attrs(u: UnitUnwind) -> str { match u { UnitUnwind.None => UNIT_ATTRS, UnitUnwind.Tables => UNIT_ATTRS_UNWIND, UnitUnwind.Foreign => UNIT_ATTRS_FOREIGN } }
 
 priv const STACK_PROBE_WIN_ATTRS: str = " \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"${MAX_STACK_FRAME_BYTES}\""
+/// A UEFI image has no guard page to commit and no `__chkstk` to call; its stack is whatever it was given.
+priv const STACK_PROBE_UEFI_ATTRS: str = " \"no-stack-arg-probe\""
 priv const STACK_PROBE_NATIVE_ATTRS: str = " \"probe-stack\"=\"inline-asm\"${STACK_PROBE_WIN_ATTRS}"
 priv const STACK_PROBE_APPLE_ARM64_ATTRS: str = " \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"16384\" \"warn-stack-size\"=\"${MAX_STACK_FRAME_BYTES}\""
 
@@ -341,6 +343,7 @@ priv const STACK_PROBE_APPLE_ARM64_ATTRS: str = " \"probe-stack\"=\"inline-asm\"
 ///   AArch64 inline probing requires LLVM 18+.
 pub fn unit_stack_probe_attrs(target: LlvmTarget) -> str {
     if target_is_wasm(target) { "" }
+    else if target is LlvmTarget.Aarch64Uefi { STACK_PROBE_UEFI_ATTRS }
     else if target_is_coff(target) { STACK_PROBE_WIN_ATTRS }
     else if target_is_apple_arm64(target) { STACK_PROBE_APPLE_ARM64_ATTRS }
     else { STACK_PROBE_NATIVE_ATTRS }
@@ -423,7 +426,8 @@ pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
         | LlvmTarget.Aarch64Watchos
         | LlvmTarget.Aarch64WatchosSimulator
         | LlvmTarget.Wasm32Unknown
-        | LlvmTarget.Wasm32Wasi => {
+        | LlvmTarget.Wasm32Wasi
+        | LlvmTarget.Aarch64Uefi => {
             let nonlazy = target_uses_nonlazybind(t)
             let jmp_buf_bytes: u64 = if t is LlvmTarget.Aarch64Linux { 320 } else { 256 }
             TargetSetjmpAbi {

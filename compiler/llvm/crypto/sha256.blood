@@ -146,7 +146,8 @@ priv fn sha256_plan(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> 
         | LlvmTarget.Aarch64Xros
         | LlvmTarget.Aarch64XrosSimulator
         | LlvmTarget.Aarch64Watchos
-        | LlvmTarget.Aarch64WatchosSimulator => {
+        | LlvmTarget.Aarch64WatchosSimulator
+        | LlvmTarget.Aarch64Uefi => {
             if isa is .NeonCrypto && crypto.sha256 { ("@__blood_sha256_arm", .Arm) } else { ("@__blood_sha256_scalar", .Scalar) }
         }
         LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => {
@@ -306,6 +307,7 @@ pub fn clmul_u64_mode(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -
             SimdIsa.Generic => ClmulMode.Software
             _ => if target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android { ClmulMode.ArmPmullLinuxProbe } else { ClmulMode.ArmPmullWinProbe }
         }
+        LlvmTarget.Aarch64Uefi => if isa is SimdIsa.NeonCrypto { ClmulMode.ArmPmull } else { ClmulMode.Software }
         LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => ClmulMode.Software
         _ => ClmulMode.Software,
     }
