@@ -104,7 +104,8 @@ priv fn asm_clobbers(text: str) -> Vec<str> {
         }
     }
     let out: Vec<str> = ["memory", "cc"]
-    for r in 0..31u64 { if general[r] { out.push("x$r") } }
+    // LLVM knows the link register by its other name alone, and passes over `x30` in silence.
+    for r in 0..31u64 { if general[r] { out.push(if r == 30 { "lr" } else { "x$r" }) } }
     for r in 0..32u64 { if vector[r] { out.push("v$r") } }
     out
 }

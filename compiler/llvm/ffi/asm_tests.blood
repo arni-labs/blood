@@ -17,7 +17,7 @@ test "@asm text keeps the assembler's braces and escapes what LLVM would read" {
 test "@asm gives up every register its text names, and all a call may change when it leaves" {
     assert asm_clobbers("mov x9, x18\nadd w10, w9, w29\nmovi v3.16b, #0\nmrs x1, s3_0_c12_c12_0") == ["memory", "cc", "x1", "x9", "x10", "v3"]
     let call = asm_clobbers("blr {0}")
-    assert call.contains("x0") && call.contains("x17") && call.contains("x30") && call.contains("v31")
+    assert call.contains("x0") && call.contains("x17") && call.contains("lr") && !call.contains("x30") && call.contains("v31")
     assert !call.contains("x18") && !call.contains("x19") && !call.contains("v8")
 }
 
