@@ -9,6 +9,9 @@
 /// - `blood_efi_write(ptr, len)`: put bytes on the console (traps and `std.sys.Stdio` arrive here);
 /// - `blood_efi_exit(code)`: stop; it must not return.
 ///
+/// Blood has no mutable globals, so `blood_efi_state()` is the address of 512 zeroed bytes the
+/// program may keep its boot state in.
+///
 /// A program reads `blood_efi_image()` / `blood_efi_system_table()` and lends memory with
 /// `blood_efi_heap(base, len)`. Until it does, allocations come from a 1 MiB block in the image.
 namespace compiler;
@@ -50,6 +53,10 @@ priv fn push_uefi_entry(mut out: str, link: str) {
     ])
     push_ir_fn(mut out, "define i64 @blood_efi_image() #0", [
         ("entry", ["%v = load i64, ptr @__blood_efi_image, align 8", "ret i64 %v"]),
+    ])
+    out.push("@__blood_efi_state = ${link}global [64 x i64] zeroinitializer, align 64\n")
+    push_ir_fn(mut out, "define i64 @blood_efi_state() #0", [
+        ("entry", ["%v = ptrtoint ptr @__blood_efi_state to i64", "ret i64 %v"]),
     ])
     push_ir_fn(mut out, "define i64 @blood_efi_system_table() #0", [
         ("entry", ["%v = load i64, ptr @__blood_efi_st, align 8", "ret i64 %v"]),

@@ -1,0 +1,29 @@
+namespace compiler;
+
+test "an @asm op becomes one LLVM inline-assembly call with its result first" {
+    assert asm_callee("mrs {ret}, cntvct_el0", [], [], "i64")
+        == "asm sideeffect \"mrs $${0:x}, cntvct_el0\", \"=&r,~{memory},~{cc}\"() nounwind"
+    assert asm_callee("str {1}, [{0}]", ["i64", "i32"], ["i64 %a", "i32 %b"], "void")
+        == "asm sideeffect \"str $${1:w}, [$${0:x}]\", \"r,r,~{memory},~{cc}\"(i64 %a, i32 %b) nounwind"
+    assert asm_callee("ldrb {ret:w}, [{0}]", ["i64"], ["i64 7"], "i64")
+        == "asm sideeffect \"ldrb $${0:w}, [$${1:x}]\", \"=&r,r,~{memory},~{cc}\"(i64 7) nounwind"
+}
+
+test "@asm text keeps the assembler's braces and escapes what LLVM would read" {
+    assert asm_llvm_text("ld1 {v0.16b}, [x9]\n.ascii \"$\\n\"", [], "void")
+        == "ld1 {v0.16b}, [x9]\\0A.ascii \\22$$$$\\5Cn\\22"
+}
+
+test "@asm gives up every register its text names, and all a call may change when it leaves" {
+    assert asm_clobbers("mov x9, x18\nadd w10, w9, w29\nmovi v3.16b, #0\nmrs x1, s3_0_c12_c12_0") == ["memory", "cc", "x1", "x9", "x10", "v3"]
+    let call = asm_clobbers("blr {0}")
+    assert call.contains("x0") && call.contains("x17") && call.contains("x30") && call.contains("v31")
+    assert !call.contains("x18") && !call.contains("x19") && !call.contains("v8")
+}
+
+test "@asm refuses an operand the op does not have" {
+    assert asm_bad_operand("mov {ret}, {0}", 1, true) is .None
+    assert asm_bad_operand("mov {ret}, {0}", 1, false) == Option.Some("{ret}")
+    assert asm_bad_operand("mov {ret}, {1:w}", 1, true) == Option.Some("{1:w}")
+    assert asm_bad_operand("ld1 {v0.16b}, [{0}]", 1, false) is .None
+}

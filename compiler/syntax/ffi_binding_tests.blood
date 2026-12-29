@@ -1,11 +1,12 @@
 namespace blood;
 
 /// A BIR `CSignature` carries `@c_symbol`'s bare C name and every other binding verbatim, because
-/// the emitter reads `objc:`/`objc_super:`/`objc_class:`/`indirect:` back from the stored symbol.
+/// the emitter reads `objc:`/`objc_super:`/`objc_class:`/`asm:`/`indirect:` back from the stored symbol.
 test "ffi_csig_symbol strips only the c_symbol binding prefix" {
     assert ffi_csig_symbol("c_symbol:foo") == "foo"
     assert ffi_csig_symbol("objc:bar") == "objc:bar"
     assert ffi_csig_symbol("indirect:baz") == "indirect:baz"
+    assert ffi_csig_symbol("asm:wfi") == "asm:wfi"
     assert ffi_csig_symbol("objc_super:qux") == "objc_super:qux"
     assert ffi_csig_symbol("objc_class:Cls") == "objc_class:Cls"
     assert ffi_csig_symbol("objc_block:once") == "objc_block:once"
@@ -17,7 +18,7 @@ test "ffi_csig_symbol strips only the c_symbol binding prefix" {
 /// `check/foreign` reads through `ffi_binding`, so an unpaired prefix or attribute here is the
 /// drift that would let the two stages disagree about one extern op.
 test "every FfiBinding kind round-trips through its prefix, attribute and name" {
-    for kind in [FfiBinding.Plain, FfiBinding.Address, FfiBinding.Indirect, FfiBinding.ObjcMsg, FfiBinding.ObjcSuper, FfiBinding.ObjcClass, FfiBinding.ObjcBlock] {
+    for kind in [FfiBinding.Plain, FfiBinding.Address, FfiBinding.Indirect, FfiBinding.ObjcMsg, FfiBinding.ObjcSuper, FfiBinding.ObjcClass, FfiBinding.ObjcBlock, FfiBinding.Asm] {
         let symbol = ffi_binding_spell(kind, "sym")
         assert ffi_binding(symbol) == kind
         assert ffi_binding_name(symbol, kind) == "sym"

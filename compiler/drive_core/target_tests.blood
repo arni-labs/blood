@@ -1,5 +1,5 @@
 /// Tests for `target.blood`: projection parity with `compiler/codegen/target_profile.blood` across
-/// all eighteen `TARGET_PROFILES` rows and both Linux musl environments, short-name/triple/Pack
+/// all nineteen `TARGET_PROFILES` rows and both Linux musl environments, short-name/triple/Pack
 /// round-trips, negative parsing refusals, and platform-specific manifest native inputs.
 namespace blood.drive_core;
 
@@ -74,6 +74,12 @@ priv fn target_test_cases() -> Vec<TargetSpecCase> {
             triple: "arm64-apple-watchos10.4-simulator",
         },
         TargetSpecCase { target: ANDROID_ARM64, llvm_target: compiler.LlvmTarget.Aarch64Android, arch: compiler.TargetArch.Aarch64, os: compiler.TargetOsKind.Android, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.Android, short: "android-arm64", triple: "aarch64-unknown-linux-android28" },
+        TargetSpecCase {
+            target: UEFI_ARM64, llvm_target: .Aarch64Uefi,
+            arch: .Aarch64, os: .Uefi,
+            obj_format: .Coff, env: .Uefi, short: "uefi-arm64",
+            triple: "aarch64-unknown-uefi",
+        },
     ]
 }
 
@@ -150,7 +156,7 @@ priv fn target_coff_no_alloc(t: Target) -> bool { t.is_coff() }
 test "is_windows and is_coff answer from the codegen profile on every canonical target" {
     for t in target_test_all_canonical() {
         assert t.is_windows() == (t == WINDOWS_X64 || t == WINDOWS_ARM64)
-        assert target_coff_no_alloc(t) == (t == WINDOWS_X64 || t == WINDOWS_ARM64)
+        assert target_coff_no_alloc(t) == (t == WINDOWS_X64 || t == WINDOWS_ARM64 || t == UEFI_ARM64)
         assert t.is_windows() == t.profile().is_windows() && t.is_coff() == t.profile().is_coff()
     }
 }
@@ -469,7 +475,7 @@ test "invalid names, bare architectures and unsupported combinations fail Target
     }
 }
 
-test "all twenty canonical targets differ in equality, ordering, hash, Show, triple and Pack bytes" {
+test "all twenty-one canonical targets differ in equality, ordering, hash, Show, triple and Pack bytes" {
     let a: Target = Target.parse("macos-arm64")?
     let b: Target = Target.parse("aarch64-apple-darwin")?
     assert a == b
@@ -481,7 +487,7 @@ test "all twenty canonical targets differ in equality, ordering, hash, Show, tri
     assert !(MACOS_ARM64 == MACOS_X64)
 
     let all = target_test_all_canonical()
-    assert all.len() == 20
+    assert all.len() == 21
     for i in 0..all.len() {
         let ti = all[i]
         assert Target.parse(ti.triple())? == ti
@@ -580,10 +586,10 @@ test "refuses x86_64 and wasm32 Apple app device, simulator and Catalyst triples
     }
 }
 
-test "cartesian arch-vendor-os-env matrix accepts only aliases of the twenty canonical targets" {
+test "cartesian arch-vendor-os-env matrix accepts only aliases of the twenty-one canonical targets" {
     let arches: [str; 3] = ["aarch64", "x86_64", "wasm32"]
     let vendors: [str; 3] = ["apple", "pc", "unknown"]
-    let oses: [str; 9] = ["darwin", "linux", "windows", "wasi", "unknown", "ios", "tvos", "xros", "watchos"]
+    let oses: [str; 10] = ["darwin", "linux", "windows", "wasi", "unknown", "ios", "tvos", "xros", "watchos", "uefi"]
     let envs: [str; 10] = ["", "gnu", "musl", "msvc", "darwin", "wasm", "simulator", "macabi", "android", "android28"]
     let canonical = target_test_all_canonical()
     let accepted: u64 = 0

@@ -730,6 +730,11 @@ priv struct CCalleeCtx { priv c: view FnCtx, priv m: view BirModule, priv sig: v
 
 priv fn c_build_callee(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, mut s: CSite, ctx: CCalleeCtx, fn_ptr: str) -> CCalleeSpec fails { BodyGap } {
     let CCalleeCtx { c, m, sig, call_id, objc_sel, objc_super_sel, variadic } = ctx
+    if asm_template_of(sig) is .Some(text) {
+        if !target_is_arm64(c.target) { fail BodyGap { reason: "an @asm op holds AArch64 instructions; mark it `@target(...)` or build for an AArch64 target" } }
+        let ret_ty: str = if sig.ret is CRet.Int { scalar } { llvm_scalar(scalar) } else { "void" }
+        return CCalleeSpec { callee: asm_callee(text, s.types, s.operands, ret_ty), ret_word: .None }
+    }
     let callee_ov: str = if fn_ptr.len() > 0 { "" }
         else if objc_super_sel is Option.Some {
             if objc_uses_stret(m, mut memo, c.target, sig)? { "objc_msgSendSuper2_stret" } else { "objc_msgSendSuper2" }
@@ -1002,12 +1007,12 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
     if sig.kind is FfiKind.Block { c_objc_block_make(mut out, mut fe, c, m, mut memo, dst, sig, args)?; return }
     let objc_sel = objc_sel_of(sig)
     let objc_super_sel = objc_super_sel_of(sig)
-    let alias_ov: str = if sig.kind is FfiKind.Indirect || objc_super_sel is Option.Some || objc_sel is Option.Some {
+    let alias_ov: str = if sig.kind is FfiKind.Indirect || sig.kind is FfiKind.Asm || objc_super_sel is Option.Some || objc_sel is Option.Some {
         ""
     } else {
         target_c_symbol_alias(c.target, sig.symbol) ?? ""
     }
-    let missing_sym: view str = if sig.kind is FfiKind.Indirect { "" }
+    let missing_sym: view str = if sig.kind is FfiKind.Indirect || sig.kind is FfiKind.Asm { "" }
         else if objc_super_sel is Option.Some { "objc_msgSendSuper2" }
         else if objc_sel is Option.Some { "objc_msgSend" }
         else if alias_ov.len() > 0 { alias_ov }

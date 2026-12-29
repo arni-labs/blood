@@ -66,6 +66,7 @@ priv fn foreign_need_text(need: ForeignNeed) -> str {
         }
         ForeignNeed.Block => "@objc passes a block object, which C reads at block->invoke (+16), so a bare fn/closure (raw code pointer) cannot cross it; wrap it in objc.BlockView, objc.OnceBlock, or objc.ObjcBlock"
         ForeignNeed.PtrElem => "a typed pointer points at what C's own declaration names: (), a scalar, a C function signature, a flat or @repr(C) record, or a handle; never str, a slice or a generic list"
+        ForeignNeed.Asm => "@asm(\"text\") takes 32- and 64-bit integers, `@ptr` slices and `@repr(C)` records, and returns () or one integer, with no fails; its text names parameter N as {N} and the result as {ret}, and no operand the op does not have"
         ForeignNeed.Indirect => "@indirect needs a first parameter fp: u64, the C function's address"
         ForeignNeed.Address => "@c_symbol(\"name\") needs a legal C symbol, no parameters, no fails, not variadic, and a CFn<F> (function) or non-function Ptr<T> / MutPtr<T> (data global) result"
         .SlicePtr => "@ptr marks a `[T]`, `mut [T]` or `Option<[T]>` whose elements are flat (and `@ptr mut Option<[T]>` cannot contain `bool` or enum tags); it crosses as one C pointer to the first element (NULL for None), with no length. A borrowed or `mut` flat `@repr(C)` struct (or `Option` of one) already crosses as `const T *` / `T *` without `@ptr` (remove `@ptr`, or use `[T]` for a slice)"

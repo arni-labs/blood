@@ -58,7 +58,7 @@ priv fn decode_attr_string(spelling: str) -> Option<str> {
 }
 
 /// Scan an extern op's attributes for `@objc("sel:")`, `@objc_super("sel:")`, `@objc_class("Cls")`,
-/// `@c_symbol("name")` or `@indirect`. Which attributes these are, what they store and how their
+/// `@c_symbol("name")`, `@asm("text")` or `@indirect`. Which attributes these are, what they store and how their
 /// argument is read all come from `FfiBinding`, the one extern-binding grammar.
 pub fn parse_objc_extern_attr(tree: Surface, attrs: Vec<SurfaceAttr>) -> ObjcExternAttr fails { Rejected } {
     let binding: Option<str> = Option.None
@@ -66,7 +66,7 @@ pub fn parse_objc_extern_attr(tree: Surface, attrs: Vec<SurfaceAttr>) -> ObjcExt
     let rest: Vec<SurfaceAttr> = []
     for a in attrs {
         if ffi_binding_of_attr(a.path) is Option.Some(kind) {
-            if binding is Option.Some { fail parse_gap(a.span.lo, "at most one @objc, @objc_super, @objc_class, @objc_block, @c_symbol or @indirect per extern op") }
+            if binding is Option.Some { fail parse_gap(a.span.lo, "at most one @objc, @objc_super, @objc_class, @objc_block, @c_symbol, @asm or @indirect per extern op") }
             attr_lo = .Some(a.span.lo)
             if kind is FfiBinding.Indirect {
                 if a.args.len() != 0 { fail parse_gap(a.span.lo, "@indirect takes no arguments") }
@@ -85,6 +85,8 @@ pub fn parse_objc_extern_attr(tree: Surface, attrs: Vec<SurfaceAttr>) -> ObjcExt
                 }
                 if kind is FfiBinding.Address {
                     if !c_symbol_ok(raw) { fail parse_gap(a.span.lo, "invalid @c_symbol argument `$raw`") }
+                } else if kind is FfiBinding.Asm {
+                    if raw.len == 0 { fail parse_gap(a.span.lo, "@asm needs instruction text") }
                 } else if kind is FfiBinding.ObjcBlock {
                     if raw != "once" && raw != "repeatable" { fail parse_gap(a.span.lo, "invalid @objc_block argument `$raw` (expected \"once\" or \"repeatable\")") }
                 } else if objc_selector_colons(raw, kind is FfiBinding.ObjcClass) is Option.None {

@@ -20,6 +20,8 @@ pub enum ForeignNeed {
     Flat,
     /// C may read this record but must not overwrite its handles or refined fields.
     WritableRecord,
+    /// `@asm` takes 32- and 64-bit integers and lent addresses, returns `()` or one, and names only those operands.
+    Asm,
     /// A `fn` parameter is a C callback: its own parameters and result cross as an op's do (a
     /// record by `move` or by value), with at most one `std.ffi.Ctx`, lent, and no nesting.
     Callback,
@@ -186,6 +188,9 @@ pub fn foreign_signature(env: blood.Sigs, row: u32, op: blood.SigOp) -> ForeignS
         }
         params[0] = ForeignParam.C { param: compiler.CParam.Block { index: 0, kind: bkind } }
         compiler.FfiKind.Block
+    } else if binding is blood.FfiBinding.Asm {
+        foreign_asm(symbol, params, ret, errno)?
+        compiler.FfiKind.Asm
     } else if binding is blood.FfiBinding.Indirect {
         if params.len() == 0 || !(params[0] is ForeignParam.C { param: compiler.CParam.Int { scalar: compiler.BirScalar.U64 } }) { fail ForeignRefused { at: ForeignAt.Param { index: 0 }, need: ForeignNeed.Indirect } }
         if op.variadic_from is Option.Some { fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Indirect } }
@@ -223,6 +228,23 @@ priv fn foreign_symbol_address(symbol: str, params: Vec<ForeignParam>, ret: Fore
     let holds = ret is ForeignRet.C { ret: compiler.CRet.Handle { nullable: false } }
     if !holds || params.len() != 0 || errno || forwards_fails || variadic_from is Option.Some || !blood.c_symbol_ok(name) {
         fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Address }
+    }
+}
+
+/// An `@asm("text")` op moves whole registers: 32- and 64-bit integers and lent addresses in,
+/// `()` or one integer out, and nothing to fail. Its text may only name operands the op has.
+priv fn foreign_asm(symbol: str, params: Vec<ForeignParam>, ret: ForeignRet, errno: bool) fails { ForeignRefused } {
+    for i in 0..params.len() {
+        if !(params[i] is ForeignParam.C { param: param } && compiler.c_param_fits_register(param)) {
+            fail ForeignRefused { at: ForeignAt.Param { index: i.to_u32() }, need: ForeignNeed.Asm }
+        }
+    }
+    let has_ret = ret is ForeignRet.C { ret: compiler.CRet.Int { scalar } } && compiler.bit_width(scalar) >= 32
+    if errno || !(has_ret || ret is ForeignRet.C { ret: compiler.CRet.Void }) {
+        fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Asm }
+    }
+    if compiler.asm_bad_operand(blood.ffi_binding_name(symbol, blood.FfiBinding.Asm), params.len(), has_ret) is .Some {
+        fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Asm }
     }
 }
 

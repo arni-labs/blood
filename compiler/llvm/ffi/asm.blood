@@ -1,0 +1,161 @@
+/// Machine instructions as an extern op: `@asm("mrs {ret}, cntvct_el0") fn ticks() -> u64`.
+///
+/// The template is AArch64 assembly. `{0}`, `{1}`, ... name the op's parameters and `{ret}` its
+/// result; each lives in one general register, written `w` for a 32-bit type and `x` for a 64-bit
+/// one, and `{0:w}` / `{0:x}` picks the other width. Any other brace is the assembler's own
+/// (`{v0.16b}`). A parameter's register is read-only: work that changes a value starts by moving it
+/// to a register the text names.
+///
+/// Side effects need no declaration: every op is ordered
+/// against all memory and the flags, and every register the text names is saved around it. Text
+/// that leaves for other code (`bl`, `blr`, `svc`, `hvc`, `smc`, `eret`) gives up every register a
+/// C call may change. `sp`, `x18` and `x29` belong to the compiler: text that changes them puts
+/// them back.
+namespace compiler;
+
+/// The template `sig` carries when it is an `@asm` op.
+pub fn asm_template_of(sig: CSignature) -> Option<str> {
+    if sig.kind is FfiKind.Asm { .Some(blood.ffi_binding_name(sig.symbol, blood.FfiBinding.Asm)) } else { .None }
+}
+
+/// One operand hole: the parameter it names (`None` for `{ret}`), the register letter it asks for
+/// (0 when it asks for none), and the byte after its `}`.
+@derive(Copy)
+priv struct AsmHole { priv param: Option<u64>, priv width: u8, priv next: u64 }
+
+/// The hole opening at `at` (a `{`), or `None` when the brace is the assembler's own.
+priv fn asm_hole(text: str, at: u64) -> Option<AsmHole> {
+    let i = at + 1
+    let param: Option<u64> = .None
+    if i + 3 <= text.len() && text[i..i + 3] == "ret" {
+        i += 3
+    } else {
+        let n: u64 = 0
+        let lo = i
+        while i < text.len() && i < lo + 2 && std.text.is_ascii_digit(text.byte(i)) {
+            n = n * 10 + (text.byte(i) - '0').to_u64()
+            i += 1
+        }
+        if i == lo { return .None }
+        param = .Some(n)
+    }
+    let width: u8 = 0
+    if i + 2 <= text.len() && text.byte(i) == ':' && (text.byte(i + 1) == 'w' || text.byte(i + 1) == 'x') {
+        width = text.byte(i + 1)
+        i += 2
+    }
+    if i < text.len() && text.byte(i) == '}' { .Some(AsmHole { param, width, next: i + 1 }) } else { .None }
+}
+
+/// The first hole of `text`, as written, that names no parameter of `params` or a result the op
+/// does not have.
+pub fn asm_bad_operand(text: str, params: u64, has_ret: bool) -> Option<str> {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '{' {
+            if asm_hole(text, i) is .Some(hole) {
+                let ok = match hole.param { .Some(n) => n < params, .None => has_ret }
+                if !ok { return .Some(text[i..hole.next].clone()) }
+                i = hole.next
+                continue
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The number a register word such as `x17` ends in, or `None` when `word` is not a letter and
+/// one or two digits.
+priv fn asm_register_number(word: str) -> Option<u64> {
+    if word.len() < 2 || word.len() > 3 { return .None }
+    let n: u64 = 0
+    for i in 1..word.len() {
+        if !std.text.is_ascii_digit(word.byte(i)) { return .None }
+        n = n * 10 + (word.byte(i) - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// The clobbers for the registers and control transfers the words of `text` spell.
+priv fn asm_clobbers(text: str) -> Vec<str> {
+    let general = Vec.filled<bool>(31, false)
+    let vector = Vec.filled<bool>(32, false)
+    let i: u64 = 0
+    while i < text.len() {
+        let lo = i
+        while i < text.len() && blood.lex_word_byte(text.byte(i)) { i += 1 }
+        if i == lo { i += 1; continue }
+        let word = text[lo..i]
+        match word {
+            "bl" | "blr" | "svc" | "hvc" | "smc" | "eret" => {
+                for r in 0..18u64 { general[r] = true }
+                general[30] = true
+                for r in 0..32u64 { if r < 8 || r > 15 { vector[r] = true } }
+            }
+            "lr" => general[30] = true
+            _ => if asm_register_number(word) is .Some(n) {
+                match word.byte(0) {
+                    'x' | 'w' => if n < 31 && n != 18 && n != 29 { general[n] = true }
+                    'v' | 'q' | 'd' | 's' | 'h' | 'b' => if n < 32 { vector[n] = true }
+                    _ => ()
+                }
+            }
+        }
+    }
+    let out: Vec<str> = ["memory", "cc"]
+    for r in 0..31u64 { if general[r] { out.push("x$r") } }
+    for r in 0..32u64 { if vector[r] { out.push("v$r") } }
+    out
+}
+
+/// `text` as an LLVM inline-assembly string: holes become numbered operands (the result, when
+/// there is one, is operand 0), and the bytes LLVM or its string syntax reads are escaped.
+priv fn asm_llvm_text(text: str, types: Vec<str>, ret_ty: str) -> str {
+    let out: str = ""
+    let first: u64 = if ret_ty == "void" { 0 } else { 1 }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '{' {
+            if asm_hole(text, i) is .Some(hole) {
+                let slot: u64 = match hole.param { .Some(n) => n + first, .None => 0 }
+                let narrow = match hole.param { .Some(n) => types[n] == "i32", .None => ret_ty == "i32" }
+                let width: str = if hole.width == 'w' || (hole.width == 0 && narrow) { "w" } else { "x" }
+                out.push("$${${slot}:${width}}")
+                i = hole.next
+                continue
+            }
+        }
+        match b {
+            '$' => out.push("$$$$")
+            '\n' => out.push("\\0A")
+            '\t' => out.push("\\09")
+            '"' => out.push("\\22")
+            '\\' => out.push("\\5C")
+            _ => out.push(text[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}
+
+/// What follows `call <ret> ` for an `@asm` op whose operands are lowered.
+pub fn asm_callee(text: str, types: Vec<str>, operands: Vec<str>, ret_ty: str) -> str {
+    let constraints: Vec<str> = []
+    // Early-clobber: a template may write its result before it has read every parameter.
+    if ret_ty != "void" { constraints.push("=&r") }
+    for _ in 0..types.len() { constraints.push("r") }
+    for c in asm_clobbers(text) { constraints.push("~{$c}") }
+    let out: str = "asm sideeffect \""
+    out.push(asm_llvm_text(text, types, ret_ty))
+    out.push("\", \"")
+    for i in 0..constraints.len() {
+        if i > 0 { out.push(",") }
+        out.push(constraints[i])
+    }
+    out.push("\"(")
+    push_join(mut out, operands)
+    out.push(") nounwind")
+    out
+}

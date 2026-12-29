@@ -1,6 +1,6 @@
 # FFI, C ABI and WebAssembly
 
-`extern service`, `@export`/`@c_fn`, `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact/trailing `*`; `Libc` alone: `Ffi {}`). List Obj-C selectors/classes, `"_Block_copy"` (`@objc_block`), `"@indirect"` (not matched by `*`). External FFI deps (even indirect) need `Dep { allow_ffi: true }` or root `Grant { via, allow_ffi: true }`; callbacks in `allow_callbacks`. With `allow_ffi`, `main`/tests can `provide` a direct dep's service without `ffi`.
+`extern service`, `@export`/`@c_fn`, `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact/trailing `*`; `Libc` alone: `Ffi {}`). List Obj-C selectors/classes, `"_Block_copy"` (`@objc_block`), `"@indirect"` and `"@asm"` (not matched by `*`). External FFI deps (even indirect) need `Dep { allow_ffi: true }` or root `Grant { via, allow_ffi: true }`; callbacks in `allow_callbacks`. With `allow_ffi`, `main`/tests can `provide` a direct dep's service without `ffi`.
 
 C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks`, `ld_flags`. Native `ld_flags`: `-pthread`, `-Wl,-rpath,<dir>`, `-L<dir>` (no space; in-package like `vendor/lib`, or under `/usr/lib`, `/usr/local/lib` or `/opt/homebrew/lib`) plus `windows`: `-Wl,/SUBSYSTEM:WINDOWS` and `-Wl,/DELAYLOAD:<name>.dll` (bare ASCII basename, <=64 B; auto-links `delayimp`). On macOS, `-Wl,-rpath,@loader_path/lib` finds a shared lib in `lib/` beside the binary. Linux `$ORIGIN` refused.
 
@@ -18,6 +18,23 @@ C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`
 - `@indirect fn op(fp: u64, p: T) -> R`: no `= "sym"` or varargs; calls `fp` (`0` traps; wasm32 also traps if `fp > std.u32.MAX`). Nest `provide { std.Unsafe } { provide { S } { ... } }` (not together; local `ffi`: root pkg's `main` matching manifest `entry` when set, test, or needs-free non-`signal_safe` export).
 - Handles (C ptrs/`@objc`/`@objc_super`; `@objc_class` no `Option`): `@repr(transparent) struct H { priv raw: u64 }` (`priv` required; `pkg/objc`, 1-`priv`-variant `u64` enum). `NULL`/`nil` traps `assertion_failed`; use `Option<H>`.
 - `@objc_block("once"|"repeatable") fn mk(f: A -> R) -> objc.ObjcBlock<fn(A) -> R>` (`OnceBlock` for `"once"`, no `fails`): closure param, `fn(...)` type arg. Linear 64-bit Darwin heap block; release: `objc.block_release`/`once_block_release` (`BlockSys`, `DarwinBlockRuntime`); `"once"` traps on reuse. Captures copyable (`"once"` also moves owned; no borrows/`mut`/`linear`/pinned/atomics/align>16); may run off-thread.
+
+## Machine instructions: `@asm`
+
+AArch64 targets only. An op of an `extern service` that is instructions, not a C call:
+
+```blood
+extern service Cpu {
+    @asm("mrs {ret}, cntvct_el0") fn ticks() -> u64
+    @asm("str {1}, [{0}]") fn store32(at: u64, v: u32)
+    @asm("mov {ret}, {0}") fn address(@ptr bytes: [u8]) -> u64
+}
+```
+
+- `{0}`, `{1}`... are the parameters, `{ret}` the result: `w` registers for 32-bit types, `x` for 64-bit; `{0:w}`/`{0:x}` override. Other braces (`{v0.16b}`) are the assembler's. Separate lines with `\n`.
+- Parameters: `u32`/`i32`/`u64`/`i64`, `@ptr` slices, `@repr(C)` structs. Result: `()` or one of those integers. No `fails`.
+- A parameter's register is read-only; `mov` it to a named register to change it. Named registers are saved for you, and `bl`/`blr`/`svc`/`hvc`/`smc`/`eret` give up all a C call may change. Memory and flags always count as changed. Put back `sp`, `x18` and `x29`.
+- The text can be inlined more than once: use numeric labels (`1:`, `1b`), never named ones.
 
 ## Exports: `@export`, `@c_fn`
 

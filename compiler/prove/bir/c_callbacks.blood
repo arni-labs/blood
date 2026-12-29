@@ -343,6 +343,11 @@ priv fn c_shapes(m: compiler.BirModule, mut abi: compiler.AbiMemo, f: compiler.B
     if sig.kind is .Indirect {
         req_rule(sig.variadic_from is .None && sig.params.len() >= 1 && sig.params[0] is compiler.CParam.Int { scalar: compiler.BirScalar.U64 }, .ParamType)?
     }
+    if sig.kind is .Asm {
+        req_rule(sig.variadic_from is .None && !sig.errno && sig.callbacks.len() == 0, .ParamType)?
+        for p in sig.params { req_rule(compiler.c_param_fits_register(p), .ParamType)? }
+        req_rule(sig.ret is compiler.CRet.Void || sig.ret is compiler.CRet.Int { scalar } && compiler.bit_width(scalar) >= 32, .ReturnType)?
+    }
     if sig.kind is .RuntimeArg {
         req_rule(sig.symbol == "blood_arg" && sig.variadic_from is .None && !sig.errno
             && sig.params.len() == 1 && sig.params[0] is compiler.CParam.Int { scalar: compiler.BirScalar.U64 }, .ParamType)?

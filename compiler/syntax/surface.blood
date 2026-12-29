@@ -484,12 +484,12 @@ pub fn declared_full(it: blood.SurfaceItem, lexical: str, written: str) -> str {
 pub fn surface_binding(s: blood.Surface, it: blood.SurfaceItem) -> str {
     if it.ns != "" { declared_full(it, it.ns, it.name) } else { declared_full(it, s.ns, it.name) }
 }
-/// An extern op's written binding: the one grammar behind `@indirect`, `@c_symbol("name")`,
+/// An extern op's written binding: the one grammar behind `@indirect`, `@asm("text")`, `@c_symbol("name")`,
 /// `@objc("sel:")`, `@objc_super("sel:")` and `@objc_class("Cls")`. Each stores a symbol prefix;
 /// parse, check, print and LLVM classify and strip through here, so no stage spells, accepts or
 /// re-parses a prefix on its own.
 @derive(Eq, Copy)
-pub enum FfiBinding { Plain, Address, Indirect, ObjcMsg, ObjcSuper, ObjcClass, ObjcBlock }
+pub enum FfiBinding { Plain, Address, Indirect, ObjcMsg, ObjcSuper, ObjcClass, ObjcBlock, Asm }
 
 /// The binding `symbol` carries, read from its prefix: `Plain` for a bare C name.
 pub fn ffi_binding(symbol: str) -> FfiBinding {
@@ -499,6 +499,7 @@ pub fn ffi_binding(symbol: str) -> FfiBinding {
     else if symbol.starts_with("objc:") { FfiBinding.ObjcMsg }
     else if symbol.starts_with("c_symbol:") { FfiBinding.Address }
     else if symbol.starts_with("indirect:") { FfiBinding.Indirect }
+    else if symbol.starts_with("asm:") { FfiBinding.Asm }
     else { FfiBinding.Plain }
 }
 
@@ -512,6 +513,7 @@ pub fn ffi_binding_prefix(kind: FfiBinding) -> str {
         FfiBinding.ObjcSuper => "objc_super:",
         FfiBinding.ObjcClass => "objc_class:",
         FfiBinding.ObjcBlock => "objc_block:",
+        FfiBinding.Asm => "asm:",
     }
 }
 
@@ -525,6 +527,7 @@ pub fn ffi_binding_attr(kind: FfiBinding) -> str {
         FfiBinding.ObjcSuper => "objc_super",
         FfiBinding.ObjcClass => "objc_class",
         FfiBinding.ObjcBlock => "objc_block",
+        FfiBinding.Asm => "asm",
     }
 }
 
@@ -536,6 +539,7 @@ pub fn ffi_binding_of_attr(attr: str) -> Option<FfiBinding> {
     else if attr == "objc_super" { Option.Some(FfiBinding.ObjcSuper) }
     else if attr == "objc_class" { Option.Some(FfiBinding.ObjcClass) }
     else if attr == "objc_block" { Option.Some(FfiBinding.ObjcBlock) }
+    else if attr == "asm" { Option.Some(FfiBinding.Asm) }
     else { Option.None }
 }
 
@@ -551,7 +555,7 @@ pub fn ffi_binding_name(symbol: str, kind: FfiBinding) -> str {
 }
 
 /// The symbol a BIR `CSignature` carries: `@c_symbol("name")` stores a prefix but the call is the
-/// bare C name, while `objc:`, `objc_super:`, `objc_class:` and `indirect:` leave the symbol
+/// bare C name, while `objc:`, `objc_super:`, `objc_class:`, `asm:` and `indirect:` leave the symbol
 /// verbatim because the emitter reads the binding back from it.
 pub fn ffi_csig_symbol(symbol: str) -> str {
     if ffi_binding(symbol) is FfiBinding.Address { ffi_binding_name(symbol, FfiBinding.Address) } else { symbol.clone() }
