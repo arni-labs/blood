@@ -270,6 +270,8 @@ test "simd_isa_for maps target triples and clang CPU flags accurately" {
     assert simd_isa_for(LlvmTarget.Aarch64Linux, arm_crypto_off.view_of()) == SimdIsa.Neon
     assert simd_isa_for(LlvmTarget.Aarch64Windows, arm_sha2_only.view_of()) == SimdIsa.Neon
     assert simd_isa_for(LlvmTarget.Aarch64Windows, arm_aes_sha2.view_of()) == SimdIsa.NeonCrypto
+    // UEFI names no baseline of its own, so the CPU the build names decides, as on Windows.
+    assert simd_isa_for(LlvmTarget.Aarch64Uefi, arm_aes_sha2.view_of()) == SimdIsa.NeonCrypto
     // Apple arm64 clmul_u64_mode respects masked-off ISA tiers instead of assuming pmull.
     let mac_no_aes: Vec<str> = ["-mcpu=apple-m1", "-Xclang", "-target-feature", "-Xclang", "-aes"]
     let mac_no_neon: Vec<str> = ["-mcpu=apple-m1", "-Xclang", "-target-feature", "-Xclang", "-neon"]

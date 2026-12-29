@@ -49,7 +49,10 @@ link with `lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib`.
   `"blood_efi_*"` in `ffi.symbols`.
 - An `extern service` may bind `blood_efi_image`, `blood_efi_system_table` and `blood_efi_state` (each
   `() -> u64`) and `blood_efi_heap(base: u64, len: u64)`, which lends the allocator memory. Until then
-  allocations come from 1 MiB inside the image.
+  allocations come from 1 MiB inside the image. Lend it once: freed blocks join their neighbours again, so
+  memory freed in small pieces can serve a large request. `blood_efi_heap_live() -> u64` says how much is in use.
+- Set `BLOOD_CPU` to the CPU the program will run on (for example `neoverse-n1`). Without it the program
+  uses no AES, SHA-2 or carry-less multiply instructions, because nothing here can ask for them at run time.
 - `x18` is the runtime's thread pointer. Save it around a firmware call.
 - Device registers and instructions are [`@asm` ops](guide/ffi.md#machine-instructions-asm).
 - `std.sys` services that need an operating system are not available.
