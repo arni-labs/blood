@@ -51,6 +51,10 @@ link with `lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib`.
   `() -> u64`) and `blood_efi_heap(base: u64, len: u64)`, which lends the allocator memory. Until then
   allocations come from 1 MiB inside the image. Lend it once: freed blocks join their neighbours again, so
   memory freed in small pieces can serve a large request. `blood_efi_heap_live() -> u64` says how much is in use.
+- The runtime runs on as many cores as the program starts. `blood_efi_thread_size() -> u64` bytes at a multiple of
+  64, filled by `blood_efi_thread(at: u64)`, are a new core's thread block: point its `x18` there before it runs any
+  Blood code, and have it call `blood_efi_heap` with memory of its own before it allocates. Each core then has its
+  own heap and its own thread-local state. A value belongs to the core that made it: hand over bytes, not values.
 - Set `BLOOD_CPU` to the CPU the program will run on (for example `neoverse-n1`). Without it the program
   uses no AES, SHA-2 or carry-less multiply instructions, because nothing here can ask for them at run time.
 - `x18` is the runtime's thread pointer. Save it around a firmware call.

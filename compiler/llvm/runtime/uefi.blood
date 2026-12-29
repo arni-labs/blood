@@ -24,7 +24,8 @@ priv const UEFI_ALLOC_MAGIC: i32 = 1110589772;
 priv const UEFI_MARK_LIVE: u64 = 4769946750012096512;
 priv const UEFI_MARK_FREE: u64 = 4991486222611251200;
 
-/// Memory the image carries for allocations made before the program lends any.
+/// Memory the image carries for the first values of thread-local data, and for allocations core 0
+/// makes before the program lends any.
 priv const UEFI_SEED_HEAP_BYTES: u64 = 1048576;
 
 pub fn push_uefi_floor(mut out: str, link: str) {
@@ -37,7 +38,9 @@ pub fn push_uefi_floor(mut out: str, link: str) {
 
 /// `efi_main`, the thread block behind `x18`, and the program's two questions about its loader.
 /// `_tls_start` opens the merged `.tls` section, so core 0 uses that section in place as its
-/// thread-local block; `_tls_end` closes it for a program that copies the block for another core.
+/// thread-local block; `_tls_end` closes it. `__blood_efi_start` keeps a copy of the section as it
+/// was loaded at the start of the seed heap, and `blood_efi_thread` lays out a thread block for
+/// another core from that copy.
 priv fn push_uefi_entry(mut out: str, link: str) {
     for line in [
         ".text", ".globl efi_main", ".p2align 2", "efi_main:",
@@ -54,8 +57,9 @@ priv fn push_uefi_entry(mut out: str, link: str) {
     out.push("@__blood_efi_image = ${link}global i64 0, align 8\n@__blood_efi_st = ${link}global i64 0, align 8\n")
     out.push("declare i32 @main(i32, ptr, ptr)\n")
     push_ir_fn(mut out, "define i64 @__blood_efi_start(i64 %image, i64 %st) #0", [
-        ("entry", ["store i64 %image, ptr @__blood_efi_image, align 8", "store i64 %st, ptr @__blood_efi_st, align 8", "%r = call i32 @main(i32 0, ptr null, ptr null)", "%w = zext i32 %r to i64", "ret i64 %w"]),
+        ("entry", ["store i64 %image, ptr @__blood_efi_image, align 8", "store i64 %st, ptr @__blood_efi_st, align 8", "%n = call i64 @__blood_efi_tls_len()", "call void @llvm.memcpy.p0.p0.i64(ptr @__blood_efi_seed, ptr @_tls_start, i64 %n, i1 false)", "%r = call i32 @main(i32 0, ptr null, ptr null)", "%w = zext i32 %r to i64", "ret i64 %w"]),
     ])
+    push_uefi_thread(mut out)
     push_ir_fn(mut out, "define i64 @blood_efi_image() #0", [
         ("entry", ["%v = load i64, ptr @__blood_efi_image, align 8", "ret i64 %v"]),
     ])
@@ -68,10 +72,26 @@ priv fn push_uefi_entry(mut out: str, link: str) {
     ])
 }
 
+/// A thread block for another core. `blood_efi_thread_size()` bytes at a multiple of 64 become the
+/// block `x18` points at (its word 11 names the slot array), the array of one slot, and at offset
+/// 192 the thread-local data, each variable with its first value.
+priv fn push_uefi_thread(mut out: str) {
+    push_ir_fn(mut out, "define private i64 @__blood_efi_tls_len() #0", [
+        ("entry", ["%a = ptrtoint ptr @_tls_start to i64", "%b = ptrtoint ptr @_tls_end to i64", "%d = sub i64 %b, %a", "%n = add i64 %d, 8", "ret i64 %n"]),
+    ])
+    push_ir_fn(mut out, "define i64 @blood_efi_thread_size() #0", [
+        ("entry", ["%n = call i64 @__blood_efi_tls_len()", "%s = add i64 %n, 192", "ret i64 %s"]),
+    ])
+    push_ir_fn(mut out, "define void @blood_efi_thread(i64 %at) #0", [
+        ("entry", ["%p = inttoptr i64 %at to ptr", "call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 192, i1 false)", "%array = getelementptr inbounds i8, ptr %p, i64 128", "%data = getelementptr inbounds i8, ptr %p, i64 192", "%word = getelementptr inbounds i8, ptr %p, i64 88", "store ptr %array, ptr %word, align 8", "store ptr %data, ptr %array, align 8", "%n = call i64 @__blood_efi_tls_len()", "call void @llvm.memcpy.p0.p0.i64(ptr %data, ptr @__blood_efi_seed, i64 %n, i1 false)", "ret void"]),
+    ])
+}
+
 /// A power-of-two allocator: a request takes the smallest `2^k` block (`k >= 5`) that holds it
 /// plus a 16-byte header. The header right below the returned pointer keeps the block's base, `k`
-/// and the live sentinel, so an over-aligned pointer frees like any other. One core allocates;
-/// nothing here locks.
+/// and the live sentinel, so an over-aligned pointer frees like any other. Every
+/// core has an allocator of its own over memory lent to that core, so nothing here locks, and a
+/// block is freed on the core that allocated it. Only core 0 may allocate before it is lent any.
 ///
 /// `free` keeps a block whole on its size's quick list, where the next request of that size finds
 /// it at once. Only when neither that list nor the region has a block do all quick blocks go back
@@ -83,9 +103,10 @@ priv fn push_uefi_allocator(mut out: str, link: str) {
     ensure_rt_decl(mut out, "@llvm.cttz.i64", "declare i64 @llvm.cttz.i64(i64, i1 immarg) nounwind readnone")
     ensure_rt_decl(mut out, "@llvm.umul.with.overflow.i64", DECL_UMUL_OVF_I64)
     out.push("@__blood_efi_seed = private global [$UEFI_SEED_HEAP_BYTES x i8] zeroinitializer, align 4096\n")
-    out.push("@__blood_efi_lo = private global i64 0, align 8\n@__blood_efi_hi = private global i64 0, align 8\n")
-    out.push("@__blood_efi_live = private global i64 0, align 8\n@__blood_efi_avail = private global i64 0, align 8\n")
-    out.push("@__blood_efi_quick = private global [64 x ptr] zeroinitializer, align 8\n@__blood_efi_free = private global [64 x ptr] zeroinitializer, align 8\n")
+    out.push("@__blood_efi_seeded = private global i32 0, align 4\n")
+    out.push("@__blood_efi_lo = private thread_local global i64 0, align 8\n@__blood_efi_hi = private thread_local global i64 0, align 8\n")
+    out.push("@__blood_efi_live = private thread_local global i64 0, align 8\n@__blood_efi_avail = private thread_local global i64 0, align 8\n")
+    out.push("@__blood_efi_quick = private thread_local global [64 x ptr] zeroinitializer, align 8\n@__blood_efi_free = private thread_local global [64 x ptr] zeroinitializer, align 8\n")
     push_uefi_buddies(mut out)
     push_ir_fn(mut out, "define i64 @blood_efi_heap_live() #0", [
         ("entry", ["%v = load i64, ptr @__blood_efi_live, align 8", "ret i64 %v"]),
@@ -171,7 +192,10 @@ priv fn push_uefi_buddies(mut out: str) {
     ])
     push_ir_fn(mut out, "define private i64 @__blood_efi_refill(i64 %k) noinline #0", [
         ("entry", ["%hi = load i64, ptr @__blood_efi_hi, align 8", "%new = icmp eq i64 %hi, 0", "br i1 %new, label %seed, label %first"]),
-        ("seed", ["%s = ptrtoint ptr @__blood_efi_seed to i64", "call void @blood_efi_heap(i64 %s, i64 $UEFI_SEED_HEAP_BYTES)", "br label %first"]),
+        // The seed is for one core; another that was lent nothing has no memory.
+        ("seed", ["%was = atomicrmw xchg ptr @__blood_efi_seeded, i32 1 monotonic", "%gone = icmp ne i32 %was, 0", "br i1 %gone, label %bare, label %own"]),
+        ("bare", ["ret i64 0"]),
+        ("own", ["%s0 = ptrtoint ptr @__blood_efi_seed to i64", "%tls = call i64 @__blood_efi_tls_len()", "%s = add i64 %s0, %tls", "%room = sub i64 $UEFI_SEED_HEAP_BYTES, %tls", "call void @blood_efi_heap(i64 %s, i64 %room)", "br label %first"]),
         ("first", ["%a = call i64 @__blood_efi_take(i64 %k)", "%hit = icmp ne i64 %a, 0", "br i1 %hit, label %got, label %size"]),
         ("size", ["%i = phi i64 [ 5, %first ], [ %i1, %dry ]", "%slot = getelementptr inbounds [64 x ptr], ptr @__blood_efi_quick, i64 0, i64 %i", "br label %one"]),
         ("one", ["%head = load ptr, ptr %slot, align 8", "%none = icmp eq ptr %head, null", "br i1 %none, label %dry, label %back"]),
@@ -227,7 +251,7 @@ priv fn push_uefi_mem(mut out: str, link: str) {
 /// `write` and `_exit` reach the program's own console and stop; the rest answers as an empty host.
 priv fn push_uefi_host_stubs(mut out: str, link: str) {
     out.push("declare void @blood_efi_write(ptr, i64)\ndeclare void @blood_efi_exit(i32)\n")
-    out.push("@__blood_efi_errno = private global i32 0, align 4\n")
+    out.push("@__blood_efi_errno = private thread_local global i32 0, align 4\n")
     push_ir_fn(mut out, "define ${link}i64 @write(i32 %fd, ptr %buf, i64 %n) #0", [
         ("entry", ["call void @blood_efi_write(ptr %buf, i64 %n)", "ret i64 %n"]),
     ])
